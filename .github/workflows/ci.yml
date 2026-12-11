@@ -12,14 +12,13 @@ jobs:
     name: Unit-Tests
     runs-on: ubuntu-latest
     steps:
-      # This repo is SHA-256. actions/checkout fetches the commit id as a
-      # refspec, and git rejects that ("couldn't find remote ref"). Fetch
-      # the named branch or pull ref instead.
+      # The GitHub repo is SHA-256. actions/checkout and a plain `git init`
+      # both speak SHA-1, so the fetch fails before the tests start.
       - name: Checkout
         env:
           GIT_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
         run: |
-          git init
+          git init --object-format=sha256
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch --depth=1 origin "$GIT_REF"
           git checkout --detach FETCH_HEAD
