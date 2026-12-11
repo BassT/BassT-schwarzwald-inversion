@@ -1,0 +1,12 @@
+[Unit]
+Description=Zweimal täglich Schwarzwald-Inversionscheck
+
+[Timer]
+OnCalendar=*-*-* 07:00:00 Europe/Berlin
+OnCalendar=*-*-* 18:00:00 Europe/Berlin
+Persistent=true
+AccuracySec=1min
+Unit=schwarzwald-inversion.service
+
+[Install]
+WantedBy=timers.target

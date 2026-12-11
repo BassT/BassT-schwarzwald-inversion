@@ -1,0 +1,255 @@
+"""Deutschen Bericht und ntfy-Versand bauen."""
+
+from __future__ import annotations
+
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+
+from schwarzwald_inversion.locations import WEBCAMS
+from schwarzwald_inversion.scoring import DayAssessment, is_foggy, is_sunny
+from schwarzwald_inversion.state import Decision
+from schwarzwald_inversion.text import german_date, german_number
+
+CLICK_URL = WEBCAMS[0][1]
+
+
+class NotifyError(Exception):
+    """ntfy hat die Meldung nicht angenommen."""
+
+
+@dataclass
+class NtfyMessage:
+    title: str
+    body: str
+    priority: int
+    tags: str
+    click: str | None = CLICK_URL
+
+
+def render_message(days: list[DayAssessment], decision: Decision, *, threshold: int) -> NtfyMessage | None:
+    if not decision.send:
+        return None
+    inversion = [day for day in days if day.is_inversion]
+    if decision.kind == "alert" and inversion:
+        return render_alert(inversion)
+    return render_status(days, threshold)
+
+
+def render_alert(days: list[DayAssessment]) -> NtfyMessage:
+    count = len(days)
+    title_count = "1 Tag" if count == 1 else f"{count} Tage"
+    lines = [f"Inversion wahrscheinlich, {title_count}.", ""]
+    for index, day in enumerate(days):
+        if index:
+            lines.append("")
+        lines.extend(_day_block(day))
+    lines.append("")
+    lines.append("Webcams:")
+    for label, url in WEBCAMS:
+        lines.append(f"- {label}: {url}")
+    max_score = max(day.score for day in days)
+    return NtfyMessage(
+        title="Schwarzwald-Inversion erwartet",
+        body="\n".join(lines).rstrip() + "\n",
+        priority=4 if max_score >= 80 else 3,
+        tags="cloud,sunny",
+    )
+
+
+def render_status(days: list[DayAssessment], threshold: int) -> NtfyMessage:
+    lines = [
+        f"Keine Inversionslage über der Schwelle ({threshold}) in den nächsten {len(days)} Tagen.",
+        "",
+    ]
+    for day in days:
+        if not day.available:
+            lines.append(f"{german_date(day.date)}  keine ausreichenden Daten")
+            continue
+        lines.append(
+            f"{german_date(day.date)}  Score {day.score}/100, {day.ceiling_text}"
+        )
+    lines.append("")
+    lines.append("Erzwungene Statusmeldung.")
+    return NtfyMessage(
+        title="Schwarzwald: keine Inversion",
+        body="\n".join(lines).rstrip() + "\n",
+        priority=2,
+        tags="cloud",
+    )
+
+
+def render_report(
+    days: list[DayAssessment],
+    *,
+    now: datetime,
+    threshold: int,
+    warnings: list[str],
+) -> str:
+    local = now.astimezone(now.tzinfo) if now.tzinfo else now
+    stamp = local.strftime("%d.%m.%Y %H:%M")
+    lines = [
+        f"Schwarzwald-Inversion — {stamp} Europe/Berlin",
+        f"Schwelle {threshold}, Mittagsfenster 10–15 Uhr",
+    ]
+    if warnings:
+        lines.append("Hinweise:")
+        lines.extend(f"- {warning}" for warning in warnings)
+    lines.append("")
+    for day in days:
+        lines.extend(_report_day(day))
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def render_payload_preview(message: NtfyMessage, *, server: str, topic: str, token: str) -> str:
+    target = f"POST {server.rstrip('/')}/{topic}" if topic else "POST (NTFY_TOPIC fehlt)"
+    auth = "Authorization: Bearer gesetzt" if token else "Authorization: kein Token"
+    return "\n".join(
+        [
+            "--- ntfy ---",
+            target,
+            f"Title: {message.title}",
+            f"Priority: {message.priority}",
+            f"Tags: {message.tags}",
+            auth,
+            "",
+            message.body.rstrip(),
+        ]
+    )
+
+
+def ntfy_url(server: str, topic: str) -> str:
+    return f"{server.rstrip('/')}/{topic.strip('/')}"
+
+
+def send_ntfy(
+    message: NtfyMessage,
+    *,
+    server: str,
+    topic: str,
+    token: str,
+    opener=urllib.request.urlopen,
+    timeout: float = 30,
+) -> None:
+    if not topic:
+        raise NotifyError("NTFY_TOPIC fehlt.")
+    request = urllib.request.Request(
+        ntfy_url(server, topic),
+        data=message.body.encode("utf-8"),
+        method="POST",
+    )
+    request.add_header("Content-Type", "text/plain; charset=utf-8")
+    request.add_header("Title", message.title)
+    request.add_header("Priority", str(message.priority))
+    request.add_header("Tags", message.tags)
+    if message.click:
+        request.add_header("Click", message.click)
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with opener(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            response.read()
+    except urllib.error.HTTPError as exc:
+        raise NotifyError(f"ntfy HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise NotifyError(f"ntfy nicht erreichbar: {exc.reason}") from exc
+    if status is not None and int(status) >= 300:
+        raise NotifyError(f"ntfy HTTP {status}")
+
+
+def _day_block(day: DayAssessment) -> list[str]:
+    lines = [
+        f"{german_date(day.date)}  Score {day.score}/100",
+        f"Nebelobergrenze: {day.ceiling_text}",
+    ]
+    valley = next((spot for spot in day.spots if spot.role == "valley"), None)
+    if valley is not None:
+        lines.append(_brief_spot(valley))
+    sunny = [spot for spot in day.spots if spot.role != "valley" and is_sunny(spot)]
+    if sunny:
+        lines.append("Sonnig:")
+        lines.extend(f"- {_brief_spot(spot)}" for spot in sunny)
+    upper = _upper_line(day)
+    if upper:
+        lines.append(upper)
+    return lines
+
+
+def _report_day(day: DayAssessment) -> list[str]:
+    if not day.available:
+        return [f"{german_date(day.date)}  {day.note or 'keine ausreichenden Stundendaten'}"]
+    marker = "  Inversion" if day.is_inversion else ""
+    lines = [f"{german_date(day.date)}  Score {day.score}/100{marker}"]
+    lines.append(
+        "  Tal {tal}, Berge {berge}, Temperatur {temp}".format(
+            tal=german_number(day.valley_points),
+            berge=german_number(day.mountain_points),
+            temp=german_number(day.thermal_points),
+        )
+    )
+    lines.append(f"  Nebelobergrenze: {day.ceiling_text}")
+    upper = _upper_line(day)
+    if upper:
+        lines.append(f"  {upper}")
+    for spot in day.spots:
+        lines.append(_report_spot(spot))
+    return lines
+
+
+def _brief_spot(spot) -> str:
+    return (
+        f"{spot.name} ({round(spot.elevation_m)} m): {_temp(spot)}, "
+        f"Sonne {_hours(spot)} h, Wolken {_percent(spot.cloud_cover)}, "
+        f"tief {_percent(spot.cloud_cover_low)}"
+    )
+
+
+def _report_spot(spot) -> str:
+    return (
+        f"  {spot.name:<12} {round(spot.elevation_m):>4d} m  {_temp(spot):>7}  "
+        f"Sonne {_hours(spot):>4} h  Wolken {_percent(spot.cloud_cover):>5}  "
+        f"tief {_percent(spot.cloud_cover_low):>5}  {_label(spot)}"
+    )
+
+
+def _upper_line(day: DayAssessment) -> str | None:
+    parts = []
+    if day.upper_925 is not None:
+        parts.append(f"925 hPa {german_number(day.upper_925)}°C")
+    if day.upper_850 is not None:
+        parts.append(f"850 hPa {german_number(day.upper_850)}°C")
+    if not parts:
+        return None
+    text = ", ".join(parts) + " über Karlsruhe"
+    if day.upper_bonus >= 3:
+        text += ", stützt die Inversion"
+    return text
+
+
+def _label(spot) -> str:
+    if is_sunny(spot):
+        return "sonnig"
+    if is_foggy(spot):
+        return "Nebel/bedeckt"
+    return "wechselnd"
+
+
+def _temp(spot) -> str:
+    if spot.temperature_c is None:
+        return "k. A."
+    return f"{german_number(spot.temperature_c)}°C"
+
+
+def _hours(spot) -> str:
+    if spot.sunshine_hours is None:
+        return "k. A."
+    return german_number(spot.sunshine_hours)
+
+
+def _percent(value: float | None) -> str:
+    if value is None:
+        return "k. A."
+    return f"{round(value)} %"
