@@ -1,0 +1,13 @@
+[Unit]
+Description=Schwarzwald-Inversionscheck (Rheintal / Nordschwarzwald)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO_ROOT@
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=@REPO_ROOT@/.env
+ExecStart=@PYTHON@ -m schwarzwald_inversion
+TimeoutStartSec=180
+Nice=10

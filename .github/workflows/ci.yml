@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit-Tests
+    runs-on: ubuntu-latest
+    steps:
+      # The GitHub repo is SHA-256. actions/checkout and a plain `git init`
+      # both speak SHA-1, so the fetch fails before the tests start.
+      - name: Checkout
+        env:
+          GIT_REF: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git fetch --depth=1 origin "$GIT_REF"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: unittest
+        run: python -m unittest discover -s tests -v
