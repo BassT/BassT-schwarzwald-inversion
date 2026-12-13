@@ -8,6 +8,9 @@ Type=oneshot
 WorkingDirectory=@REPO_ROOT@
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=@REPO_ROOT@/.env
+# Minus: Fehler beim Update (Netz, lokale Änderungen, kein Fast-Forward) stoppen den Check nicht.
+ExecStartPre=-@REPO_ROOT@/deploy/update-checkout.sh
 ExecStart=@PYTHON@ -m schwarzwald_inversion
+# git fetch im Pre-Schritt ist auf 20s begrenzt.
 TimeoutStartSec=180
 Nice=10
