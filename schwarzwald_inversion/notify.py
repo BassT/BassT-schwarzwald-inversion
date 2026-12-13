@@ -12,7 +12,11 @@ from schwarzwald_inversion.scoring import DayAssessment, is_foggy, is_sunny
 from schwarzwald_inversion.state import Decision
 from schwarzwald_inversion.text import german_date, german_number
 
-CLICK_URL = WEBCAMS[0][1]
+# ntfy erlaubt höchstens drei Aktionen. Der Rest der Webcams bleibt im Text.
+NTFY_ACTION_LIMIT = 3
+# Volle Sonne reicht ab etwa 40 % Gesamtbewölkung nicht mehr für „sonnig“
+# (sky_quality bleibt unter 0,60). Ab hier heißt der Status bewölkt.
+BEWOELKT_AB = 40.0
 
 
 class NotifyError(Exception):
@@ -25,7 +29,7 @@ class NtfyMessage:
     body: str
     priority: int
     tags: str
-    click: str | None = CLICK_URL
+    actions: str = ""
 
 
 def render_message(days: list[DayAssessment], decision: Decision, *, threshold: int) -> NtfyMessage | None:
@@ -55,6 +59,7 @@ def render_alert(days: list[DayAssessment]) -> NtfyMessage:
         body="\n".join(lines).rstrip() + "\n",
         priority=4 if max_score >= 80 else 3,
         tags="cloud,sunny",
+        actions=webcam_actions(),
     )
 
 
@@ -106,18 +111,26 @@ def render_report(
 def render_payload_preview(message: NtfyMessage, *, server: str, topic: str, token: str) -> str:
     target = f"POST {server.rstrip('/')}/{topic}" if topic else "POST (NTFY_TOPIC fehlt)"
     auth = "Authorization: Bearer gesetzt" if token else "Authorization: kein Token"
-    return "\n".join(
-        [
-            "--- ntfy ---",
-            target,
-            f"Title: {message.title}",
-            f"Priority: {message.priority}",
-            f"Tags: {message.tags}",
-            auth,
-            "",
-            message.body.rstrip(),
-        ]
-    )
+    lines = [
+        "--- ntfy ---",
+        target,
+        f"Title: {message.title}",
+        f"Priority: {message.priority}",
+        f"Tags: {message.tags}",
+        auth,
+    ]
+    if message.actions:
+        lines.append(f"Actions: {message.actions}")
+    lines.extend(["", message.body.rstrip()])
+    return "\n".join(lines)
+
+
+def webcam_actions(webcams: tuple[tuple[str, str], ...] = WEBCAMS) -> str:
+    """view-Aktionen für die ersten Webcams. Ein Tippen auf die Meldung selbst bleibt in der App."""
+    parts = []
+    for label, url in webcams[:NTFY_ACTION_LIMIT]:
+        parts.append(f"view, {_action_label(label)}, {url}")
+    return "; ".join(parts)
 
 
 def ntfy_url(server: str, topic: str) -> str:
@@ -144,8 +157,8 @@ def send_ntfy(
     request.add_header("Title", message.title)
     request.add_header("Priority", str(message.priority))
     request.add_header("Tags", message.tags)
-    if message.click:
-        request.add_header("Click", message.click)
+    if message.actions:
+        request.add_header("Actions", message.actions)
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
@@ -168,10 +181,14 @@ def _day_block(day: DayAssessment) -> list[str]:
     valley = next((spot for spot in day.spots if spot.role == "valley"), None)
     if valley is not None:
         lines.append(_brief_spot(valley))
-    sunny = [spot for spot in day.spots if spot.role != "valley" and is_sunny(spot)]
-    if sunny:
-        lines.append("Sonnig:")
-        lines.extend(f"- {_brief_spot(spot)}" for spot in sunny)
+    # Jede Höhenlage mit Status, damit hohe Wolken über der Nebelgrenze sichtbar bleiben.
+    heights = sorted(
+        (spot for spot in day.spots if spot.role != "valley"),
+        key=lambda spot: spot.elevation_m,
+    )
+    if heights:
+        lines.append("Höhen:")
+        lines.extend(f"- {_brief_spot(spot, with_label=True)}" for spot in heights)
     upper = _upper_line(day)
     if upper:
         lines.append(upper)
@@ -199,9 +216,10 @@ def _report_day(day: DayAssessment) -> list[str]:
     return lines
 
 
-def _brief_spot(spot) -> str:
+def _brief_spot(spot, *, with_label: bool = False) -> str:
+    status = f"{_label(spot)}, " if with_label else ""
     return (
-        f"{spot.name} ({round(spot.elevation_m)} m): {_temp(spot)}, "
+        f"{spot.name} ({round(spot.elevation_m)} m): {status}{_temp(spot)}, "
         f"Sonne {_hours(spot)} h, Wolken {_percent(spot.cloud_cover)}, "
         f"tief {_percent(spot.cloud_cover_low)}"
     )
@@ -234,7 +252,15 @@ def _label(spot) -> str:
         return "sonnig"
     if is_foggy(spot):
         return "Nebel/bedeckt"
+    if spot.cloud_cover is not None and spot.cloud_cover >= BEWOELKT_AB:
+        return "bewölkt"
     return "wechselnd"
+
+
+def _action_label(label: str) -> str:
+    """Kurzer Button-Text. Komma und Semikolon zerlegen die ntfy-Kopfzeile."""
+    short = label.split(",", 1)[0].split(";", 1)[0].strip()
+    return short or "Webcam"
 
 
 def _temp(spot) -> str:
