@@ -20,6 +20,8 @@ Eine Meldung gibt es nur, wenn der Score die Schwelle erreicht (Standard 65), Ta
 
 Die Nebelobergrenze ist die Höhe, an der es von bedeckt zu sonnig wechselt, zum Beispiel „ca. 910 m (zwischen Kaltenbronn und Unterstmatt)“. Liegt der nächste sonnige Punkt weit über dem Tal, heißt es „spätestens auf Dobel-Höhe“.
 
+Die Alarmmeldung führt darunter jede Höhenlage auf: Temperatur, Sonnenscheindauer, Gesamtbewölkung, tiefe Bewölkung und ein Status (sonnig, bewölkt, Nebel/bedeckt oder wechselnd). Liegen über der Nebelgrenze noch hohe Wolken, steht das in der Zeile.
+
 DWD-ICON setzt die Sonnenscheindauer gelegentlich auf eine volle Stunde, obwohl die Bewölkung hoch ist. Sonnig zählt eine Lage deshalb nur bei niedriger Bewölkung und passender Direktstrahlung. Die Druckflächen-Temperaturen sind auf `/v1/dwd-icon` verfügbar und gehen als Bonus ein. Fehlen sie, bleibt der Höhengradient zwischen Karlsruhe und den Bergen.
 
 ## Orte
@@ -112,6 +114,8 @@ python3 -m unittest discover -s tests -v
 Die Tests sprechen weder Open-Meteo noch ntfy an. GitHub Actions (`.github/workflows/ci.yml`) macht auf Push und Pull Request genau das, ohne Secrets und ohne Live-Aufruf.
 
 ## Webcams in der Meldung
+
+Alle Links stehen im Text. Ein Tippen auf die Benachrichtigung öffnet diesen Text in der ntfy-App. Die Alarmmeldung hängt die ersten drei Links zusätzlich als Ansicht-Schaltflächen an; mehr als drei Aktionen erlaubt ntfy nicht.
 
 - Hornisgrinde, Blick in die Rheinebene: https://www.grindehuette.de/webcams
 - Mehliskopf: https://mehliskopf.de/mehliskopf/media/webcam
