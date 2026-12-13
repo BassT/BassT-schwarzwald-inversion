@@ -74,8 +74,8 @@ python3 -m schwarzwald_inversion --dry-run --threshold 80 --state-file /tmp/inve
 Der Timer feuert um 07:00 und 18:00 Europe/Berlin. `Persistent=true` holt einen verpassten Lauf nach, wenn das Notebook geschlafen hat oder aus war — einmal, nicht für jede versäumte Uhrzeit. Das reicht, weil jeder Lauf die nächsten drei Tage neu bewertet.
 
 ```bash
-git clone https://github.com/BassT/BassT-schwarzwald-inversion.git
-cd BassT-schwarzwald-inversion
+git clone https://github.com/BassT/schwarzwald-inversion.git ~/schwarzwald-inversion
+cd ~/schwarzwald-inversion
 cp .env.example .env
 chmod 600 .env
 python3 -m schwarzwald_inversion --dry-run
@@ -83,7 +83,11 @@ python3 -m schwarzwald_inversion --dry-run
 sudo loginctl enable-linger "$USER"
 ```
 
-`install-systemd.sh` ist mehrfach aufrufbar. Es schreibt die Units nach `~/.config/systemd/user/`, lädt systemd neu und aktiviert den Timer. Nach einem verschobenen Checkout einfach erneut ausführen.
+`install-systemd.sh` ist mehrfach aufrufbar. Es schreibt die Units nach `~/.config/systemd/user/`, lädt systemd neu und aktiviert den Timer. Nach einem verschobenen Checkout einfach erneut ausführen. sudo braucht nur der einmalige Linger; die Units und das Update laufen ohne sudo.
+
+Vor jedem Lauf aktualisiert `ExecStartPre` den Checkout mit `deploy/update-checkout.sh`. Das Skript holt `origin/main` und führt nur einen Fast-Forward aus. Schlägt das fehl, weil kein Netz da ist, versionierte Dateien lokal geändert sind oder `main` nicht per Fast-Forward zu `origin/main` passt, steht eine Warnung im Journal und der Check läuft mit dem Code, der schon da ist. Das Skript setzt nichts zurück, verwirft keine lokalen Änderungen und liest oder schreibt `.env` nicht. Liegt `.env` im lokalen `main` oder in `origin/main`, bleibt das Update aus. Das Minus vor dem Befehl (`ExecStartPre=-…`) sorgt dafür, dass ein Fehler im Update den Check nicht abbricht.
+
+Damit das wirkt, muss die Unit einmal neu installiert werden (`./deploy/install-systemd.sh`). Danach kommen Merges nach `main` mit dem nächsten Lauf an, um 07:00 oder 18:00, oder beim manuellen Start. Änderungen an den Vorlagen unter `deploy/systemd/` brauchen wieder den Installer. Der Checkout soll dafür sauber auf `main` bleiben; lokale Commits oder Änderungen an versionierten Dateien halten das automatische Update an, der Check läuft trotzdem.
 
 ```bash
 systemctl --user start schwarzwald-inversion.service
@@ -95,12 +99,12 @@ Ohne `enable-linger` läuft der Benutzer-Timer nur in einer angemeldeten Sitzung
 
 ### cron, falls gewünscht
 
-cron holt verschlafene Läufe nicht nach. Für ein Notebook ist der systemd-Timer die passendere Variante. Wer trotzdem cron will, trägt in die Benutzer-crontab (`crontab -e`):
+cron holt verschlafene Läufe nicht nach und zieht auch kein `origin/main`. Für ein Notebook ist der systemd-Timer die passendere Variante. Wer trotzdem cron will, trägt in die Benutzer-crontab (`crontab -e`):
 
 ```
 CRON_TZ=Europe/Berlin
-0 7 * * * cd /pfad/zum/BassT-schwarzwald-inversion && /usr/bin/python3 -m schwarzwald_inversion
-0 18 * * * cd /pfad/zum/BassT-schwarzwald-inversion && /usr/bin/python3 -m schwarzwald_inversion
+0 7 * * * cd /pfad/zum/schwarzwald-inversion && /usr/bin/python3 -m schwarzwald_inversion
+0 18 * * * cd /pfad/zum/schwarzwald-inversion && /usr/bin/python3 -m schwarzwald_inversion
 ```
 
 Das Programm liest `.env` aus dem Arbeitsverzeichnis. Ein vorheriges `source` ist nicht nötig.

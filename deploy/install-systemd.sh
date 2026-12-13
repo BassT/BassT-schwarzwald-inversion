@@ -16,6 +16,11 @@ if ! PYTHON="$(command -v python3)"; then
   exit 1
 fi
 
+if [[ ! -x "$ROOT/deploy/update-checkout.sh" ]]; then
+  echo "deploy/update-checkout.sh fehlt oder ist nicht ausführbar." >&2
+  exit 1
+fi
+
 SERVICE_TEMPLATE="$ROOT/deploy/systemd/schwarzwald-inversion.service.in"
 TIMER_TEMPLATE="$ROOT/deploy/systemd/schwarzwald-inversion.timer"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -74,7 +79,7 @@ fi
 
 systemctl --user daemon-reload
 systemctl --user enable --now schwarzwald-inversion.timer
-echo "Timer aktiv."
+echo "Timer aktiv. Vor jedem Lauf Fast-Forward auf origin/main; bei Problemen Warnung und Check mit dem vorhandenen Code."
 systemctl --user list-timers schwarzwald-inversion.timer --no-pager || true
 echo
 echo "Damit der Timer auch ohne angemeldete Sitzung läuft:"
