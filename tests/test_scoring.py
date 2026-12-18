@@ -8,6 +8,7 @@ from datetime import datetime
 from schwarzwald_inversion.locations import LOCATIONS
 from schwarzwald_inversion.scoring import (
     BERLIN,
+    VALLEY_FULL_CREDIT,
     UpperAir,
     aggregate_spot,
     assess_day,
@@ -17,6 +18,7 @@ from schwarzwald_inversion.scoring import (
     is_sunny,
     thermal_points,
     upcoming_dates,
+    valley_fog_factor,
     valley_fog_points,
 )
 from tests.helpers import classic_series, classic_spots, classic_upper, hourly, lapse_temp, spot
@@ -37,14 +39,19 @@ class ValleyPointsTests(unittest.TestCase):
 
 class ThermalTests(unittest.TestCase):
     def test_isothermal_and_real_inversion_and_standard_lapse(self):
+        # 1000 m Höhenunterschied. Isothermie bleibt klein, ein warmes
+        # Polster (+4 °C) schöpft den Gradienten aus, der Standardgradient ist 0.
         valley = spot(LOCATIONS[0], temperature_c=0.0, elevation_m=122)
         level = spot(LOCATIONS[5], elevation_m=1122, role="mountain")
 
         level.temperature_c = 0.0
-        self.assertEqual(thermal_points(valley, [level]), 20)
+        self.assertEqual(thermal_points(valley, [level]), 8)
 
         level.temperature_c = 2.0
-        self.assertEqual(thermal_points(valley, [level]), 23)
+        self.assertEqual(thermal_points(valley, [level]), 15)
+
+        level.temperature_c = 4.0
+        self.assertEqual(thermal_points(valley, [level]), 22)
 
         level.temperature_c = -6.5
         self.assertEqual(thermal_points(valley, [level]), 0)
@@ -56,6 +63,14 @@ class ThermalTests(unittest.TestCase):
         with_upper = thermal_points(valley, [mountain], UpperAir(3.0, -4.0))
         self.assertGreater(with_upper, without)
         self.assertLessEqual(with_upper, 25)
+
+
+class ValleyFactorTests(unittest.TestCase):
+    def test_factor_is_zero_without_fog_and_full_once_the_deck_is_closed(self):
+        self.assertEqual(valley_fog_factor(0), 0.0)
+        self.assertEqual(valley_fog_factor(VALLEY_FULL_CREDIT), 1.0)
+        self.assertEqual(valley_fog_factor(VALLEY_FULL_CREDIT + 12), 1.0)
+        self.assertAlmostEqual(valley_fog_factor(VALLEY_FULL_CREDIT / 2), 0.25)
 
 
 class ScenarioTests(unittest.TestCase):
@@ -91,6 +106,94 @@ class ScenarioTests(unittest.TestCase):
         self.assertIsNone(day.sunny_tier)
         self.assertIn("Hornisgrinde", day.ceiling_text)
         self.assertIn("keine Auflösung", day.ceiling_text)
+
+    def test_december_16_sunny_valley_collapses_toward_zero(self):
+        # Di 15.12. 18:00 und Mi 16.12. 07:00: das Tal wurde sonnig, der Score
+        # blieb früher bei etwa 60, weil die Höhen klar und wärmer waren.
+        evening = _sunny_valley_spots(
+            valley_temp=7.8,
+            cloud=16,
+            low=16,
+            sunshine=5.0,
+            mountain_temp=12.0,
+        )
+        evening_day = assess_day(
+            "2026-12-16",
+            evening,
+            upper=UpperAir(12.0, 8.0),
+            threshold=65,
+        )
+        self.assertEqual(evening_day.valley_points, 0)
+        self.assertLessEqual(evening_day.score, 5)
+        self.assertFalse(evening_day.is_inversion)
+        self.assertTrue(any(is_sunny(item) for item in evening_day.spots if item.role != "valley"))
+        self.assertGreater(evening_day.spots[-1].temperature_c, evening_day.spots[0].temperature_c)
+
+        morning = _sunny_valley_spots(
+            valley_temp=6.0,
+            cloud=42,
+            low=42,
+            sunshine=3.7,
+            mountain_temp=12.0,
+        )
+        morning_day = assess_day(
+            "2026-12-16",
+            morning,
+            upper=UpperAir(10.0, 6.0),
+            threshold=65,
+        )
+        self.assertEqual(morning_day.valley_points, 0)
+        self.assertLessEqual(morning_day.score, 5)
+        self.assertFalse(morning_day.is_inversion)
+        self.assertEqual(morning_day.ceiling_text, "keine Nebeldecke im Rheintal")
+
+    def test_warm_heights_score_higher_than_a_weak_or_negative_gradient(self):
+        warm = _foggy_valley(mountain_temperature=lambda loc: 7.0)
+        weak = _foggy_valley(mountain_temperature=lambda loc: 1.0)
+        cold = _foggy_valley(
+            mountain_temperature=lambda loc: lapse_temp(1.0, 122, loc.expected_elevation_m)
+        )
+        self.assertTrue(warm.is_inversion)
+        self.assertGreaterEqual(warm.score, 85)
+        self.assertGreaterEqual(warm.thermal_points, 20)
+        self.assertLessEqual(weak.thermal_points, 12)
+        self.assertLess(cold.thermal_points, 1)
+        self.assertGreaterEqual(warm.score - weak.score, 10)
+        self.assertGreaterEqual(warm.thermal_points - weak.thermal_points, 10)
+        self.assertGreaterEqual(warm.score - cold.score, 15)
+        self.assertGreater(warm.score, weak.score)
+        self.assertGreater(weak.score, cold.score)
+
+    def test_closed_valley_cloud_keeps_the_score_despite_icon_sunshine(self):
+        spots = []
+        for loc in LOCATIONS:
+            if loc.is_valley:
+                spots.append(
+                    spot(
+                        loc,
+                        temperature_c=1.0,
+                        cloud_cover=100,
+                        cloud_cover_low=100,
+                        sunshine_hours=5.0,
+                        direct_radiation=10,
+                    )
+                )
+            else:
+                spots.append(
+                    spot(
+                        loc,
+                        temperature_c=6.0,
+                        cloud_cover=10,
+                        cloud_cover_low=5,
+                        sunshine_hours=4.5,
+                        direct_radiation=160,
+                    )
+                )
+        day = assess_day("2026-12-16", spots, threshold=65)
+        self.assertGreaterEqual(day.valley_points, 25)
+        self.assertGreaterEqual(day.score, 65)
+        self.assertTrue(day.is_inversion)
+        self.assertTrue(is_foggy(day.spots[0]))
 
     def test_sunny_everywhere_is_not_an_inversion(self):
         spots = []
@@ -235,3 +338,60 @@ class WindowTests(unittest.TestCase):
         self.assertEqual([day.date for day in later], ["2026-12-14", "2026-12-15", "2026-12-16"])
         self.assertTrue(all(not day.available for day in later))
         self.assertEqual(empty_day("2026-12-14", "x").score, 0)
+
+
+def _sunny_valley_spots(*, valley_temp, cloud, low, sunshine, mountain_temp):
+    """Klares, warmes Tal und sonnige, wärmere Höhen. Früher Score nahe 60."""
+    spots = []
+    for loc in LOCATIONS:
+        if loc.is_valley:
+            spots.append(
+                spot(
+                    loc,
+                    temperature_c=valley_temp,
+                    cloud_cover=cloud,
+                    cloud_cover_low=low,
+                    sunshine_hours=sunshine,
+                    direct_radiation=170,
+                )
+            )
+        else:
+            spots.append(
+                spot(
+                    loc,
+                    temperature_c=mountain_temp,
+                    cloud_cover=10,
+                    cloud_cover_low=5,
+                    sunshine_hours=5.0,
+                    direct_radiation=180,
+                )
+            )
+    return spots
+
+
+def _foggy_valley(*, mountain_temperature):
+    spots = []
+    for loc in LOCATIONS:
+        if loc.is_valley:
+            spots.append(
+                spot(
+                    loc,
+                    temperature_c=1.0,
+                    cloud_cover=98,
+                    cloud_cover_low=96,
+                    sunshine_hours=0.2,
+                    direct_radiation=8,
+                )
+            )
+        else:
+            spots.append(
+                spot(
+                    loc,
+                    temperature_c=mountain_temperature(loc),
+                    cloud_cover=12,
+                    cloud_cover_low=8,
+                    sunshine_hours=4.5,
+                    direct_radiation=160,
+                )
+            )
+    return assess_day("2026-12-16", spots, threshold=65)

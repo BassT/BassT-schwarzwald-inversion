@@ -10,6 +10,7 @@ from pathlib import Path
 
 from schwarzwald_inversion.scoring import BERLIN
 from schwarzwald_inversion.state import (
+    dismiss_alerts,
     evaluate_dedup,
     load_state,
     prune_state,
@@ -19,12 +20,13 @@ from schwarzwald_inversion.state import (
 
 
 class Day:
-    def __init__(self, date, score, inversion=True, tier="unterstmatt", ceiling=910):
+    def __init__(self, date, score, inversion=True, tier="unterstmatt", ceiling=910, available=True):
         self.date = date
         self.score = score
         self.is_inversion = inversion
         self.sunny_tier = tier
         self.ceiling_m = ceiling
+        self.available = available
 
 
 class DedupTests(unittest.TestCase):
@@ -85,10 +87,15 @@ class DedupTests(unittest.TestCase):
         )
         self.assertTrue(decision.send)
         self.assertEqual(decision.kind, "status")
-        record_notifications(state, [Day("2026-12-13", 10, inversion=False)], now=datetime(2026, 12, 13, 8, tzinfo=BERLIN))
-        # record_notifications ersetzt die Map durch die aktuellen Inversionstage.
-        # Der CLI-Pfad ruft es bei einer reinen Statusmeldung nicht auf.
-        self.assertEqual(state["dates"], {})
+        record_notifications(
+            state,
+            [Day("2026-12-13", 10, inversion=False)],
+            now=datetime(2026, 12, 13, 8, tzinfo=BERLIN),
+        )
+        # Keine Inversion wird eingetragen, Tage außerhalb der Liste bleiben.
+        # Entwarnungen löscht erst dismiss_alerts.
+        self.assertNotIn("2026-12-13", state["dates"])
+        self.assertIn("2026-12-20", state["dates"])
 
     def test_prune_drops_past_dates_only(self):
         state = {
@@ -101,6 +108,134 @@ class DedupTests(unittest.TestCase):
         self.assertTrue(prune_state(state, "2026-12-11"))
         self.assertEqual(list(state["dates"]), ["2026-12-13"])
         self.assertFalse(prune_state(state, "2026-12-11"))
+
+    def test_all_clear_once_then_realert_then_all_clear_again(self):
+        state = {"version": 1, "dates": {}}
+        alerted = Day("2026-12-16", 92)
+        now = datetime(2026, 12, 15, 18, 0, tzinfo=BERLIN)
+        first = evaluate_dedup([alerted], state, force=False, today="2026-12-15")
+        self.assertEqual(first.kind, "alert")
+        self.assertEqual(first.clears, [])
+        record_notifications(state, [alerted], now=now)
+
+        collapsed = Day("2026-12-16", 0, inversion=False, tier=None)
+        cleared = evaluate_dedup([collapsed], state, force=False, today="2026-12-15")
+        self.assertTrue(cleared.send)
+        self.assertEqual(cleared.kind, "all_clear")
+        self.assertEqual([day.date for day in cleared.clears], ["2026-12-16"])
+        self.assertIn("Entwarnung", cleared.reason)
+        self.assertIn("Mi 16.12.", cleared.reason)
+        self.assertIn("Score 0", cleared.reason)
+        dismiss_alerts(state, cleared.clears)
+        self.assertEqual(state["dates"], {})
+
+        again = evaluate_dedup([collapsed], state, force=False, today="2026-12-16")
+        self.assertFalse(again.send)
+        self.assertEqual(again.kind, "none")
+        self.assertEqual(again.clears, [])
+
+        returned = Day("2026-12-16", 88)
+        realert = evaluate_dedup([returned], state, force=False, today="2026-12-16")
+        self.assertTrue(realert.send)
+        self.assertEqual(realert.kind, "alert")
+        self.assertIn("neuer Termin", realert.reason)
+        self.assertEqual(realert.clears, [])
+        record_notifications(state, [returned], now=datetime(2026, 12, 16, 7, 0, tzinfo=BERLIN))
+
+        second_drop = Day("2026-12-16", 4, inversion=False, tier=None)
+        second_clear = evaluate_dedup([second_drop], state, force=False, today="2026-12-16")
+        self.assertEqual(second_clear.kind, "all_clear")
+        self.assertEqual([day.date for day in second_clear.clears], ["2026-12-16"])
+        dismiss_alerts(state, second_clear.clears)
+        self.assertNotIn("2026-12-16", state["dates"])
+
+    def test_all_clear_ignores_past_dates_and_dates_outside_the_window(self):
+        state = {
+            "version": 1,
+            "dates": {
+                "2026-12-13": {"score": 90, "sunny_tier": "unterstmatt"},
+                "2026-12-20": {"score": 77, "sunny_tier": "dobel"},
+            },
+        }
+        decision = evaluate_dedup(
+            [Day("2026-12-14", 5, inversion=False, tier=None)],
+            state,
+            force=False,
+            today="2026-12-13",
+        )
+        self.assertFalse(decision.send)
+        self.assertEqual(decision.clears, [])
+        self.assertIn("2026-12-13", state["dates"])
+        self.assertIn("2026-12-20", state["dates"])
+
+    def test_missing_data_does_not_all_clear(self):
+        state = {"version": 1, "dates": {"2026-12-14": {"score": 88, "sunny_tier": "dobel"}}}
+        decision = evaluate_dedup(
+            [Day("2026-12-14", 0, inversion=False, tier=None, available=False)],
+            state,
+            force=False,
+            today="2026-12-13",
+        )
+        self.assertFalse(decision.send)
+        self.assertEqual(decision.clears, [])
+        self.assertIn("2026-12-14", state["dates"])
+
+    def test_collapse_beside_an_unchanged_inversion_is_only_the_all_clear(self):
+        state = {
+            "version": 1,
+            "dates": {
+                "2026-12-16": {"score": 80, "sunny_tier": "unterstmatt"},
+                "2026-12-17": {"score": 80, "sunny_tier": "unterstmatt"},
+            },
+        }
+        decision = evaluate_dedup(
+            [
+                Day("2026-12-16", 0, inversion=False, tier=None),
+                Day("2026-12-17", 82),
+            ],
+            state,
+            force=False,
+            today="2026-12-15",
+        )
+        self.assertTrue(decision.send)
+        self.assertEqual(decision.kind, "all_clear")
+        self.assertEqual([day.date for day in decision.clears], ["2026-12-16"])
+        dismiss_alerts(state, decision.clears)
+        self.assertNotIn("2026-12-16", state["dates"])
+        self.assertEqual(state["dates"]["2026-12-17"]["score"], 80)
+
+    def test_score_jump_and_collapse_travel_together(self):
+        state = {
+            "version": 1,
+            "dates": {
+                "2026-12-16": {"score": 80, "sunny_tier": "unterstmatt"},
+                "2026-12-17": {"score": 70, "sunny_tier": "unterstmatt"},
+            },
+        }
+        decision = evaluate_dedup(
+            [
+                Day("2026-12-16", 8, inversion=False, tier=None),
+                Day("2026-12-17", 96),
+            ],
+            state,
+            force=False,
+            today="2026-12-15",
+        )
+        self.assertEqual(decision.kind, "alert")
+        self.assertIn("Score", decision.reason)
+        self.assertIn("Entwarnung", decision.reason)
+        self.assertEqual([day.date for day in decision.clears], ["2026-12-16"])
+
+    def test_dismiss_alerts_removes_only_the_named_dates(self):
+        state = {
+            "version": 1,
+            "dates": {
+                "2026-12-16": {"score": 90},
+                "2026-12-20": {"score": 77},
+            },
+        }
+        dismiss_alerts(state, [Day("2026-12-16", 0, inversion=False)])
+        self.assertEqual(list(state["dates"]), ["2026-12-20"])
 
 
 class StateFileTests(unittest.TestCase):

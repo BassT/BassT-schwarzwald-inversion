@@ -14,9 +14,16 @@ from schwarzwald_inversion.config import (
 )
 from schwarzwald_inversion.fetch import FetchError, fetch_forecast
 from schwarzwald_inversion.locations import LOCATIONS
-from schwarzwald_inversion.notify import NotifyError, render_message, render_payload_preview, render_report, send_ntfy
+from schwarzwald_inversion.notify import (
+    NotifyError,
+    render_messages,
+    render_payload_preview,
+    render_report,
+    send_ntfy,
+)
 from schwarzwald_inversion.scoring import BERLIN, evaluate
 from schwarzwald_inversion.state import (
+    dismiss_alerts,
     evaluate_dedup,
     load_state,
     prune_state,
@@ -68,6 +75,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _persist_decision(state, days, decision, *, now, pruned, path) -> None:
+    """Schreibt Alarm und Entwarnung erst nach erfolgreichem Versand.
+
+    Ein Alarm aktualisiert die Inversionstage und lässt Tage außerhalb des
+    Fensters stehen. Die Entwarnung entfernt nur die zusammengebrochenen Tage.
+    """
+    recorded = False
+    if decision.kind == "alert" and any(day.is_inversion for day in days):
+        record_notifications(state, days, now=now)
+        recorded = True
+    if decision.clears:
+        dismiss_alerts(state, decision.clears)
+        recorded = True
+    if recorded or pruned:
+        save_state(path, state)
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -101,23 +125,24 @@ def main(
         today = moment.date().isoformat()
         pruned = prune_state(state, today)
         decision = evaluate_dedup(days, state, force=config.force_notify, today=today)
-        message = render_message(days, decision, threshold=config.threshold)
+        messages = render_messages(days, decision, threshold=config.threshold)
         print(
             render_report(days, now=moment, threshold=config.threshold, warnings=forecast.warnings),
             file=out,
         )
         print(file=out)
         print(f"Entscheidung: {decision.reason}", file=out)
-        if message is not None:
-            print(
-                render_payload_preview(
-                    message,
-                    server=config.server,
-                    topic=config.topic,
-                    token=config.token,
-                ),
-                file=out,
-            )
+        if messages:
+            for message in messages:
+                print(
+                    render_payload_preview(
+                        message,
+                        server=config.server,
+                        topic=config.topic,
+                        token=config.token,
+                    ),
+                    file=out,
+                )
             if config.dry_run:
                 print("ntfy: nicht gesendet (dry-run).", file=out)
             else:
@@ -125,17 +150,21 @@ def main(
                     raise ConfigError(
                         "NTFY_TOPIC fehlt. In der lokalen .env setzen, nichts wird gesendet."
                     )
-                (send or send_ntfy)(
-                    message,
-                    server=config.server,
-                    topic=config.topic,
-                    token=config.token,
+                for message in messages:
+                    (send or send_ntfy)(
+                        message,
+                        server=config.server,
+                        topic=config.topic,
+                        token=config.token,
+                    )
+                _persist_decision(
+                    state,
+                    days,
+                    decision,
+                    now=moment,
+                    pruned=pruned,
+                    path=config.state_file,
                 )
-                if any(day.is_inversion for day in days):
-                    record_notifications(state, days, now=moment)
-                    save_state(config.state_file, state)
-                elif pruned:
-                    save_state(config.state_file, state)
                 print("ntfy: gesendet.", file=out)
         else:
             print("ntfy: keine Meldung.", file=out)

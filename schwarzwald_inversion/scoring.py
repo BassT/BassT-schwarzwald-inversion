@@ -4,8 +4,14 @@ Der Score (0–100) setzt sich aus drei Teilen zusammen:
 
 - Talnebel Karlsruhe (0–40): hohe tiefe Bewölkung, wenig Sonne
 - Bergsonne (0–35): klare und strahlungsreiche Höhenlagen
-- Temperatur (0–25): flacher als −0,65 °C/100 m, plus ein kleiner Bonus
-  aus 925 hPa / 850 hPa über Karlsruhe
+- Temperatur (0–25): deutlich wärmere Höhen wiegen stark, ein flacher
+  oder negativer Gradient bleibt klein; plus ein kleiner Bonus aus
+  925 hPa / 850 hPa über Karlsruhe
+
+Berg- und Temperaturpunkte werden mit dem Talnebel gewichtet. Volle
+Wertung ab einer geschlossenen tiefen Wolkendecke (28 Talpunkte),
+darunter quadratisch gegen null. Ein sonniges oder nur locker bewölktes
+Tal bleibt so bei 0, auch wenn die Höhen klar und wärmer sind.
 
 Gemeldet wird nur, wenn der Score die Schwelle erreicht, Tal und Berge
 jeweils mindestens 15 Punkte beitragen und mindestens eine Höhenlage
@@ -32,6 +38,17 @@ WINDOW_END_HOUR = 15
 STANDARD_LAPSE_C_PER_100M = -0.65
 VALLEY_GATE = 15.0
 MOUNTAIN_GATE = 15.0
+# 28 Punkte sind die Wolkenkomponente bei geschlossener tiefer Bewölkung
+# (ab etwa 95 %). Ab hier zählen Berge und Temperatur voll — auch wenn
+# ICON gleichzeitig eine volle Sonnenscheindauer meldet.
+VALLEY_FULL_CREDIT = 28.0
+# Isothermie bleibt bei 8 Punkten. Ein warmes Polster kommt dazu und ist
+# bei +0,40 °C/100 m voll (14 Punkte, zusammen 22). Der Höhenbonus füllt
+# bis zur Decke von 25 auf.
+ISOTHERMAL_POINTS = 8.0
+WARM_LAYER_POINTS = 14.0
+WARM_LAPSE_FULL_C_PER_100M = 0.40
+GRADIENT_CAP = 22.0
 HEIGHT_925_M = 760.0
 HEIGHT_850_M = 1450.0
 CEILING_GAP_M = 350.0
@@ -78,6 +95,19 @@ class DayAssessment:
 
 def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
     return max(low, min(high, value))
+
+
+def valley_fog_factor(valley_points: float) -> float:
+    """0–1. Sonne und Wärme auf den Höhen zählen erst bei grauem Tal.
+
+    Volle Wertung ab `VALLEY_FULL_CREDIT`. Darunter quadratisch, damit ein
+    sonniges Karlsruhe nicht mehr bei etwa 60 liegt, nur weil die Höhen
+    klar und etwas wärmer sind.
+    """
+    if VALLEY_FULL_CREDIT <= 0:
+        return 0.0
+    ratio = clamp(valley_points / VALLEY_FULL_CREDIT)
+    return ratio * ratio
 
 
 def valley_fog_points(
@@ -167,8 +197,25 @@ def upper_air_bonus(
     return min(5.0, bonus)
 
 
+def gradient_points(lapse: float) -> float:
+    """0–22 aus dem Höhengradienten in °C/100 m.
+
+    Der Standardgradient ist 0. Isothermie bleibt im unteren Bereich
+    (`ISOTHERMAL_POINTS`). Erst ein deutlich positives Gefälle — Höhen
+    wärmer als das kalte Tal — schöpft den Wärmeanteil aus.
+    """
+    anomaly = lapse - STANDARD_LAPSE_C_PER_100M
+    if anomaly <= 0:
+        return 0.0
+    base = clamp(anomaly / abs(STANDARD_LAPSE_C_PER_100M)) * ISOTHERMAL_POINTS
+    if lapse <= 0:
+        return base
+    warm = clamp(lapse / WARM_LAPSE_FULL_C_PER_100M) * WARM_LAYER_POINTS
+    return min(GRADIENT_CAP, base + warm)
+
+
 def thermal_points(valley: SpotWindow, mountains: list[SpotWindow], upper: UpperAir | None = None) -> float:
-    """0–25. Wärmer als der Standardgradient, besonders wenn die Höhe wärmer als das Tal ist."""
+    """0–25. Deutlich wärmere Höhen wiegen stark, ein flacher Gradient bleibt klein."""
     best = 0.0
     if valley.temperature_c is not None:
         for mountain in mountains:
@@ -178,13 +225,7 @@ def thermal_points(valley: SpotWindow, mountains: list[SpotWindow], upper: Upper
             if dh_100 < 3.0:
                 continue
             lapse = (mountain.temperature_c - valley.temperature_c) / dh_100
-            anomaly = lapse - STANDARD_LAPSE_C_PER_100M
-            points = clamp(anomaly / 0.65) * 18.0
-            if lapse >= 0:
-                points = max(points, 20.0)
-                if lapse > 0:
-                    points += 3.0
-            best = max(best, points)
+            best = max(best, gradient_points(lapse))
     bonus = upper_air_bonus(valley.temperature_c, valley.elevation_m, upper)
     return min(25.0, best + bonus)
 
@@ -233,15 +274,21 @@ def assess_day(
     valley = valley_spots[0]
     low_cloud = valley.cloud_cover_low if valley.cloud_cover_low is not None else valley.cloud_cover
     valley_pts = valley_fog_points(low_cloud, valley.sunshine_hours, valley.window_hours)
-    mountain_pts = mountain_sun_points(mountains)
-    thermal_pts = thermal_points(valley, mountains, upper)
+    mountain_raw = mountain_sun_points(mountains)
+    thermal_raw = thermal_points(valley, mountains, upper)
+    # Ohne graues Tal dürfen sonnige Höhen und ein Wärmeüberschuss den
+    # Score nicht mehr auf ~60 heben. Die Alarmtore sehen die Rohsignale,
+    # der veröffentlichte Score die gewichteten Punkte.
+    factor = valley_fog_factor(valley_pts)
+    mountain_pts = mountain_raw * factor
+    thermal_pts = thermal_raw * factor
     raw = valley_pts + mountain_pts + thermal_pts
     score = int(round(max(0.0, min(100.0, raw))))
     ceiling_m, ceiling_text, sunny_tier = estimate_ceiling(valley, mountains)
     inversion = (
         score >= threshold
         and valley_pts >= VALLEY_GATE
-        and mountain_pts >= MOUNTAIN_GATE
+        and mountain_raw >= MOUNTAIN_GATE
         and sunny_tier is not None
     )
     upper_925 = None if upper is None else upper.temperature_925hPa

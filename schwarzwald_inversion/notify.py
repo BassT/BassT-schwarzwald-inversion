@@ -32,13 +32,45 @@ class NtfyMessage:
     actions: str = ""
 
 
-def render_message(days: list[DayAssessment], decision: Decision, *, threshold: int) -> NtfyMessage | None:
+def render_messages(days: list[DayAssessment], decision: Decision, *, threshold: int) -> list[NtfyMessage]:
+    """Alarm, Status und Entwarnung. Eine Entwarnung hängt zusätzlich an, wenn nötig."""
     if not decision.send:
-        return None
+        return []
+    messages: list[NtfyMessage] = []
     inversion = [day for day in days if day.is_inversion]
     if decision.kind == "alert" and inversion:
-        return render_alert(inversion)
-    return render_status(days, threshold)
+        messages.append(render_alert(inversion))
+    elif decision.kind == "status":
+        messages.append(render_status(days, threshold))
+    clears = list(decision.clears)
+    if clears:
+        messages.append(render_all_clear(clears, threshold=threshold))
+    return messages
+
+
+def render_message(days: list[DayAssessment], decision: Decision, *, threshold: int) -> NtfyMessage | None:
+    messages = render_messages(days, decision, threshold=threshold)
+    return messages[0] if messages else None
+
+
+def render_all_clear(days: list[DayAssessment], *, threshold: int) -> NtfyMessage:
+    """Deutsche Entwarnung. Kein Click und keine Aktionen, damit ein Tippen den Text öffnet."""
+    if len(days) == 1:
+        intro = f"Entwarnung: {german_date(days[0].date)} ist keine Inversion mehr."
+    else:
+        labels = ", ".join(german_date(day.date) for day in days)
+        intro = f"Entwarnung: {labels} sind keine Inversion mehr."
+    lines = [intro, ""]
+    for index, day in enumerate(days):
+        if index:
+            lines.append("")
+        lines.extend(_clear_details(day, threshold, with_date=len(days) > 1))
+    return NtfyMessage(
+        title="Schwarzwald: Entwarnung",
+        body="\n".join(lines).rstrip() + "\n",
+        priority=4,
+        tags="cloud",
+    )
 
 
 def render_alert(days: list[DayAssessment]) -> NtfyMessage:
@@ -173,6 +205,43 @@ def send_ntfy(
         raise NotifyError(f"ntfy HTTP {status}")
 
 
+def _clear_details(day: DayAssessment, threshold: int, *, with_date: bool) -> list[str]:
+    if day.score < threshold:
+        score_line = f"Score {day.score}/100, unter der Schwelle ({threshold})."
+    else:
+        score_line = f"Score {day.score}/100."
+    if with_date:
+        score_line = f"{german_date(day.date)}  {score_line}"
+    lines = [score_line]
+    spots = list(getattr(day, "spots", []) or [])
+    valley = next((spot for spot in spots if spot.role == "valley"), None)
+    if valley is not None:
+        lines.append(_brief_spot(valley, with_label=True))
+    heights = sorted(
+        (spot for spot in spots if spot.role != "valley"),
+        key=lambda spot: spot.elevation_m,
+    )
+    if heights:
+        lines.append("Höhen:")
+        lines.extend(f"- {_brief_spot(spot, with_label=True)}" for spot in heights)
+    cause = _clear_cause(spots)
+    if cause:
+        lines.append(cause)
+    return lines
+
+
+def _clear_cause(spots: list) -> str | None:
+    valley = next((spot for spot in spots if spot.role == "valley"), None)
+    heights = [spot for spot in spots if spot.role != "valley"]
+    if valley is not None and not is_foggy(valley):
+        return "Das Tal ist nicht grau oder neblig, deshalb keine Inversion."
+    if heights and not any(is_sunny(spot) for spot in heights):
+        return "Auf den Höhen ist es nicht sonnig, deshalb keine Inversion."
+    if spots:
+        return "Die Lage erfüllt die Alarmbedingung nicht mehr."
+    return None
+
+
 def _day_block(day: DayAssessment) -> list[str]:
     lines = [
         f"{german_date(day.date)}  Score {day.score}/100",
@@ -242,7 +311,7 @@ def _upper_line(day: DayAssessment) -> str | None:
     if not parts:
         return None
     text = ", ".join(parts) + " über Karlsruhe"
-    if day.upper_bonus >= 3:
+    if day.upper_bonus >= 3 and day.is_inversion:
         text += ", stützt die Inversion"
     return text
 
