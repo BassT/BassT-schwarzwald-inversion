@@ -10,7 +10,9 @@ from datetime import datetime
 from schwarzwald_inversion.locations import LOCATIONS
 from schwarzwald_inversion.notify import (
     render_alert,
+    render_all_clear,
     render_message,
+    render_messages,
     render_payload_preview,
     render_report,
     render_status,
@@ -210,6 +212,76 @@ class MessageTests(unittest.TestCase):
         self.assertIn("kein Token", missing)
 
 
+class AllClearTests(unittest.TestCase):
+    def _sunny_valley(self):
+        profiles = {
+            "karlsruhe": dict(
+                temperature_c=7.8,
+                cloud_cover=16,
+                cloud_cover_low=16,
+                sunshine_hours=5.0,
+                direct_radiation=170,
+            ),
+        }
+        spots = []
+        for loc in LOCATIONS:
+            if loc.id in profiles:
+                spots.append(spot(loc, **profiles[loc.id]))
+            else:
+                spots.append(
+                    spot(
+                        loc,
+                        temperature_c=12.0,
+                        cloud_cover=10,
+                        cloud_cover_low=5,
+                        sunshine_hours=5.0,
+                        direct_radiation=180,
+                    )
+                )
+        return assess_day("2026-12-16", spots, upper=UpperAir(12.0, 8.0), threshold=65)
+
+    def test_all_clear_names_the_date_score_valley_and_heights(self):
+        day = self._sunny_valley()
+        self.assertLessEqual(day.score, 5)
+        message = render_all_clear([day], threshold=65)
+        self.assertEqual(message.title, "Schwarzwald: Entwarnung")
+        self.assertEqual(message.priority, 4)
+        self.assertEqual(message.actions, "")
+        self.assertIn("Entwarnung: Mi 16.12. ist keine Inversion mehr.", message.body)
+        self.assertIn(f"Score {day.score}/100, unter der Schwelle (65).", message.body)
+        self.assertIn("Karlsruhe (122 m): sonnig, 7,8°C, Sonne 5,0 h, Wolken 16 %, tief 16 %", message.body)
+        self.assertIn("Höhen:", message.body)
+        self.assertIn("Hornisgrinde (1158 m): sonnig, 12,0°C", message.body)
+        self.assertIn("Das Tal ist nicht grau oder neblig, deshalb keine Inversion.", message.body)
+        preview = render_payload_preview(message, server="https://ntfy.sh", topic="topic", token="")
+        self.assertNotIn("Click:", preview)
+        self.assertNotIn("Actions:", preview)
+
+    def test_alert_and_all_clear_are_two_messages(self):
+        classic = assess_day("2026-12-17", classic_spots(), upper=classic_upper(), threshold=65)
+        cleared = self._sunny_valley()
+        messages = render_messages(
+            [cleared, classic],
+            Decision(True, "alert", "neuer Termin", [cleared]),
+            threshold=65,
+        )
+        self.assertEqual([message.title for message in messages], [
+            "Schwarzwald-Inversion erwartet",
+            "Schwarzwald: Entwarnung",
+        ])
+        self.assertIn("Do 17.12.", messages[0].body)
+        self.assertIn("Mi 16.12.", messages[1].body)
+
+    def test_two_days_share_one_all_clear(self):
+        first = self._sunny_valley()
+        second = assess_day("2026-12-17", classic_spots(), threshold=100)
+        second.is_inversion = False
+        message = render_all_clear([first, second], threshold=65)
+        self.assertIn("Mi 16.12., Do 17.12. sind keine Inversion mehr.", message.body)
+        self.assertIn("Mi 16.12.  Score", message.body)
+        self.assertIn("Do 17.12.  Score", message.body)
+
+
 class SendTests(unittest.TestCase):
     def test_post_headers_and_bearer(self):
         message = render_alert([assess_day("2026-12-13", classic_spots(), upper=classic_upper())])
@@ -238,6 +310,25 @@ class SendTests(unittest.TestCase):
         self.assertEqual(message.actions.count("view, "), 3)
         self.assertNotIn("skilifte-kaltenbronn", message.actions)
         self.assertIn("Nebelobergrenze".encode("utf-8"), request.data)
+
+    def test_all_clear_has_no_click_and_no_actions(self):
+        day = assess_day("2026-12-16", classic_spots(), threshold=100)
+        day.is_inversion = False
+        message = render_all_clear([day], threshold=65)
+        captured = []
+
+        def opener(request, timeout=30):
+            del timeout
+            captured.append(request)
+            return Response()
+
+        send_ntfy(message, server="https://ntfy.sh", topic="topic", token="", opener=opener)
+        request = captured[0]
+        self.assertEqual(request.get_header("Title"), "Schwarzwald: Entwarnung")
+        self.assertEqual(request.get_header("Priority"), "4")
+        self.assertIsNone(request.get_header("Click"))
+        self.assertIsNone(request.get_header("Actions"))
+        self.assertIn("Entwarnung".encode("utf-8"), request.data)
 
     def test_without_token_there_is_no_authorization_header(self):
         message = render_status([], 65)

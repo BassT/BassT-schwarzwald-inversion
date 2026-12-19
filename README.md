@@ -14,9 +14,11 @@ Pro Tag ein Score von 0 bis 100:
 | --- | ---: | --- |
 | Tal | 0–40 | Karlsruhe: hohe tiefe Bewölkung, wenig Sonne |
 | Berge | 0–35 | mindestens eine klare, strahlungsreiche Höhenlage; mehrere sonnige Gipfel zählen extra |
-| Temperatur | 0–25 | flacher als −0,65 °C/100 m, dazu ein kleiner Bonus aus 925 hPa und 850 hPa über Karlsruhe |
+| Temperatur | 0–25 | deutlich wärmere Höhen wiegen stark, ein flacher oder negativer Gradient bleibt klein; dazu ein kleiner Bonus aus 925 hPa und 850 hPa über Karlsruhe |
 
 Eine Meldung gibt es nur, wenn der Score die Schwelle erreicht (Standard 65), Tal und Berge jeweils mindestens 15 Punkte haben und wirklich eine Höhenlage sonnig ist. Geschlossene Wolken überall, auch bei einer Temperaturumkehr, bleiben stumm. Ein sonniger Tag im Tal ebenfalls.
+
+Berg- und Temperaturpunkte zählen nur anteilig zum Talnebel. Volle Wertung gibt es ab 28 Talpunkten, das ist eine geschlossene tiefe Wolkendecke. Darunter fällt der Faktor quadratisch gegen null. Wenig Wolken oder mehrere Sonnenstunden in Karlsruhe drücken den Score deshalb gegen 0, auch wenn die Höhen klar sind oder wärmer als das Tal. Im Temperaturanteil bleibt Isothermie klein; ein deutlich positives Gefälle (Höhen spürbar wärmer als das Tal, voll nahe +0,40 °C/100 m) schöpft ihn aus.
 
 Die Nebelobergrenze ist die Höhe, an der es von bedeckt zu sonnig wechselt, zum Beispiel „ca. 910 m (zwischen Kaltenbronn und Unterstmatt)“. Liegt der nächste sonnige Punkt weit über dem Tal, heißt es „spätestens auf Dobel-Höhe“.
 
@@ -41,7 +43,9 @@ Daten: `https://api.open-meteo.com/v1/dwd-icon`, Zeitzone `Europe/Berlin`, stün
 
 ## Deduplizierung
 
-Der Zustand liegt in `~/.local/state/schwarzwald-inversion/state.json` (oder `STATE_FILE`). Ein Tag wird erneut gemeldet, wenn er neu ist, der Score um mindestens 15 Punkte springt oder die unterste sonnige Höhenlage wechselt. Dieselbe Lage am Abend noch einmal zu schicken, entfällt. `--dry-run` schreibt die Datei nicht.
+Der Zustand liegt in `~/.local/state/schwarzwald-inversion/state.json` (oder `STATE_FILE`). Ein Tag wird erneut gemeldet, wenn er neu ist, der Score um mindestens 15 Punkte springt oder die unterste sonnige Höhenlage wechselt. Dieselbe Lage am Abend noch einmal zu schicken, entfällt.
+
+Fällt ein bereits gemeldeter Tag später im aktuellen Vorhersagefenster unter die Alarmbedingung, geht einmal eine Entwarnung raus: welches Datum, der aktuelle Score, das Tal und die Höhen. Weitere Läufe, solange der Tag unten bleibt, bleiben still. Steigt er wieder darüber, gibt es einen neuen Alarm, und eine erneute Entwarnung, wenn er danach wieder fällt. Tage, die schon vorbei sind oder nicht mehr im Fenster liegen, lösen keine Entwarnung aus. `--dry-run` schreibt die Datei nicht und schickt auch keine Entwarnung.
 
 ## Konfiguration
 

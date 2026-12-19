@@ -27,7 +27,7 @@ class CliTests(unittest.TestCase):
         self.state = Path(self.tmp.name) / "state.json"
         self.missing_env = str(Path(self.tmp.name) / "missing.env")
 
-    def run_cli(self, extra, *, fetch, send=None, environ=None):
+    def run_cli(self, extra, *, fetch, send=None, environ=None, now=None):
         stdout = StringIO()
         stderr = StringIO()
         code = main(
@@ -41,7 +41,7 @@ class CliTests(unittest.TestCase):
             environ={} if environ is None else environ,
             fetch=fetch,
             send=send,
-            now=NOW,
+            now=NOW if now is None else now,
             stdout=stdout,
             stderr=stderr,
         )
@@ -111,6 +111,155 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(len(sent), 1)
         self.assertIn("Höhenstufe", out)
+
+    def test_all_clear_once_then_silence_then_realert(self):
+        sent = []
+
+        def send(message, **kwargs):
+            del kwargs
+            sent.append(message)
+
+        env = {"NTFY_TOPIC": "schwarzwald-inversion-ka7m"}
+        code, out, err = self.run_cli([], fetch=make_fetch(classic_series(DAY)), send=send, environ=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].title, "Schwarzwald-Inversion erwartet")
+        self.assertIn(DAY, json.loads(self.state.read_text(encoding="utf-8"))["dates"])
+
+        sent.clear()
+        code, out, err = self.run_cli([], fetch=make_fetch(sunny_series(DAY)), send=send, environ=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].title, "Schwarzwald: Entwarnung")
+        self.assertEqual(sent[0].actions, "")
+        self.assertIn("Entwarnung", sent[0].body)
+        self.assertIn("So 13.12.", sent[0].body)
+        self.assertIn("Karlsruhe", sent[0].body)
+        self.assertIn("unter der Schwelle", sent[0].body)
+        self.assertIn("Entwarnung", out)
+        self.assertIn("ntfy: gesendet.", out)
+        self.assertNotIn(DAY, json.loads(self.state.read_text(encoding="utf-8"))["dates"])
+
+        sent.clear()
+        code, out, err = self.run_cli([], fetch=make_fetch(sunny_series(DAY)), send=send, environ=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sent, [])
+        self.assertIn("keine Meldung", out)
+        self.assertNotIn("Entwarnung", out)
+
+        sent.clear()
+        code, out, err = self.run_cli([], fetch=make_fetch(classic_series(DAY)), send=send, environ=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].title, "Schwarzwald-Inversion erwartet")
+        self.assertIn("neuer Termin", out)
+        self.assertIn(DAY, json.loads(self.state.read_text(encoding="utf-8"))["dates"])
+
+    def test_dry_run_prints_all_clear_without_sending_or_writing_state(self):
+        save_state(
+            self.state,
+            {"version": 1, "dates": {DAY: {"score": 92, "sunny_tier": "unterstmatt"}}},
+        )
+        before = self.state.read_text(encoding="utf-8")
+
+        def send(message, **kwargs):
+            del message, kwargs
+            raise AssertionError("dry-run darf keine Entwarnung senden")
+
+        code, out, err = self.run_cli(
+            ["--dry-run"],
+            fetch=make_fetch(sunny_series(DAY)),
+            send=send,
+            environ={"NTFY_TOPIC": "topic"},
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Schwarzwald: Entwarnung", out)
+        self.assertIn("ntfy: nicht gesendet (dry-run).", out)
+        self.assertNotIn("Click:", out)
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+    def test_evening_run_does_not_all_clear_a_finished_day(self):
+        save_state(
+            self.state,
+            {"version": 1, "dates": {DAY: {"score": 96, "sunny_tier": "unterstmatt"}}},
+        )
+        before = self.state.read_text(encoding="utf-8")
+        sent = []
+
+        def send(message, **kwargs):
+            del kwargs
+            sent.append(message)
+
+        evening = datetime(2026, 12, 13, 18, 0, tzinfo=BERLIN)
+        code, out, err = self.run_cli(
+            [],
+            fetch=make_fetch(classic_series(DAY)),
+            send=send,
+            environ={"NTFY_TOPIC": "topic"},
+            now=evening,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sent, [])
+        self.assertIn("keine Meldung", out)
+        self.assertNotIn("Entwarnung", out)
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+    def test_alert_keeps_a_future_day_that_has_no_fresh_data(self):
+        save_state(
+            self.state,
+            {"version": 1, "dates": {"2026-12-14": {"score": 88, "sunny_tier": "dobel"}}},
+        )
+        sent = []
+
+        def send(message, **kwargs):
+            del kwargs
+            sent.append(message)
+
+        code, out, err = self.run_cli(
+            [],
+            fetch=make_fetch(classic_series(DAY)),
+            send=send,
+            environ={"NTFY_TOPIC": "topic"},
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].title, "Schwarzwald-Inversion erwartet")
+        self.assertNotIn("Entwarnung", out)
+        stored = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertIn(DAY, stored["dates"])
+        self.assertEqual(stored["dates"]["2026-12-14"]["score"], 88)
+
+    def test_force_and_all_clear_send_both_messages(self):
+        save_state(
+            self.state,
+            {
+                "version": 1,
+                "dates": {
+                    DAY: {"score": 90, "sunny_tier": "unterstmatt"},
+                    "2026-12-20": {"score": 77, "sunny_tier": "dobel"},
+                },
+            },
+        )
+        sent = []
+
+        def send(message, **kwargs):
+            del kwargs
+            sent.append(message)
+
+        code, _out, err = self.run_cli(
+            ["--force-notify"],
+            fetch=make_fetch(sunny_series(DAY)),
+            send=send,
+            environ={"NTFY_TOPIC": "topic"},
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual([message.title for message in sent], [
+            "Schwarzwald: keine Inversion",
+            "Schwarzwald: Entwarnung",
+        ])
+        stored = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertNotIn(DAY, stored["dates"])
+        self.assertIn("2026-12-20", stored["dates"])
 
     def test_force_status_does_not_drop_a_future_alert(self):
         save_state(
